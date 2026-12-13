@@ -10,9 +10,9 @@ from torch.utils.data import DataLoader
 from transformers import PreTrainedModel
 from trl.models.utils import prepare_deepspeed
 from trl.trainer import disable_dropout_in_model
-from trl.trainer.utils import selective_log_softmax
 from typing import Dict, List, Optional, Tuple, Union
 
+from swift.rlhf_trainers.utils import selective_log_softmax
 from swift.sequence_parallel import GatherLoss, sequence_parallel
 from swift.utils import HfConfigFactory
 
@@ -128,10 +128,32 @@ class RLHFTrainerMixin:
         return res
 
     def _get_train_sampler(self, train_dataset=None):
-        get_train_sampler = super()._get_train_sampler
-        parameters = inspect.signature(get_train_sampler).parameters
-        kwargs = {'train_dataset': train_dataset} if 'train_dataset' in parameters else {}
-        return get_train_sampler(**kwargs)
+        if train_dataset is None:
+            train_dataset = self.train_dataset
+        if getattr(self.args, 'train_dataloader_shuffle', True) or train_dataset is None:
+            # shuffle=True keeps HF Trainer's own sampler strategy untouched, so an existing run's
+            # read order is not silently changed by this override.
+            get_train_sampler = super()._get_train_sampler
+            parameters = inspect.signature(get_train_sampler).parameters
+            kwargs = {'train_dataset': train_dataset} if 'train_dataset' in parameters else {}
+            return get_train_sampler(**kwargs)
+        # `--train_dataloader_shuffle false` used to be silently DEAD on the RLHF path: the SFT
+        # trainers consume it in DataLoaderMixin's BatchSamplerShard, but this trainer family never
+        # reaches that mixin, so HF Trainer's default RandomSampler shuffled the data whatever the
+        # flag said. Honor the flag by reading the dataset in its own order, as SFT does.
+        from torch.utils.data import SequentialSampler
+        return SequentialSampler(train_dataset)
+
+    @staticmethod
+    def _packed_sequence_sum(values: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        """Sum contiguous packed token values without reading sequence lengths on the host."""
+        segment_ids = torch.repeat_interleave(
+            torch.arange(lengths.shape[0], device=lengths.device), lengths, output_size=values.shape[0])
+        # Match torch.sum's effective accumulation precision for low-precision inputs.
+        accumulation_values = values.float() if values.dtype in (torch.float16, torch.bfloat16) else values
+        result = accumulation_values.new_zeros((lengths.shape[0], *values.shape[1:]))
+        result.index_add_(0, segment_ids, accumulation_values)
+        return result.to(values.dtype)
 
     def get_per_token_logps(
         self,
@@ -163,7 +185,7 @@ class RLHFTrainerMixin:
             labels = labels.to(logits.device)
             loss_mask = loss_mask.to(logits.device)
             mean_logits = reduce_logits
-            per_token_logps = torch.gather(logits.log_softmax(-1), dim=2, index=labels.unsqueeze(2)).squeeze(2)
+            per_token_logps = selective_log_softmax(logits, labels)
             position_ids = sequence_parallel.real_position_ids
             total_per_token_logps, total_loss_mask = GatherLoss.apply(per_token_logps, loss_mask, 1, position_ids)
             total_mean_logits = sequence_parallel.gather(mean_logits, dim=1, position_ids=position_ids)

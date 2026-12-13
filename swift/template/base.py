@@ -23,9 +23,11 @@ from transformers.integrations import is_deepspeed_zero3_enabled
 from transformers.utils import strtobool
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
-from swift.utils import Processor, ProcessorMixin, get_env_args, get_logger, remove_response, retry_decorator, to_device
+from swift.utils import (Processor, ProcessorMixin, get_env_args, get_logger, remove_arrow_padding, remove_response,
+                         retry_decorator, to_device)
 from .template_inputs import StdTemplateInputs, TemplateInputs
-from .utils import Context, ContextType, StopWordsCriteria, fetch_one, findall, get_last_user_round, split_str_parts_by
+from .utils import (Context, ContextType, StopWordsCriteria, fetch_one, findall, get_last_user_round,
+                    get_token_backed_response_ids, split_str_parts_by)
 from .vision_utils import _check_path, load_audio, load_batch, load_image, rescale_image
 
 logger = get_logger()
@@ -68,11 +70,6 @@ class Template(ProcessorMixin):
     # For pure text models, the default is True; for multimodal models, the default is False.
     support_padding_free = None
     jinja_enable_thinking_key = 'enable_thinking'
-    # If True, only inject non_thinking_prefix when the previous turn is a 'user' turn.
-    # Set this in subclasses where thinking / tool_call / tool_response / follow-up
-    # assistant text live in the same logical turn (e.g. Gemma4, DeepSeekV3.1), so
-    # the assistant turn after a tool_response should NOT open a new thinking block.
-    non_thinking_prefix_only_after_user: bool = False
     model_accepts_loss_kwargs: Optional[bool] = None
 
     is_encoder_decoder = False
@@ -127,12 +124,13 @@ class Template(ProcessorMixin):
         template_meta.check_system(default_system)
         if default_system is not None:
             template_meta.default_system = default_system
-        if enable_thinking is None:
-            enable_thinking = template_meta.is_thinking and not template_meta.non_thinking_prefix
         self.response_prefix = response_prefix
         self.template_meta: 'TemplateMeta' = template_meta
         self.use_chat_template = use_chat_template
-        self.enable_thinking = enable_thinking
+        self._explicit_enable_thinking = enable_thinking  # None = not specified by the caller
+        if enable_thinking is None:
+            enable_thinking = template_meta.default_enable_thinking
+        self.enable_thinking = self._normalize_enable_thinking(enable_thinking)
         self.preserve_thinking = preserve_thinking
         self.add_non_thinking_prefix = add_non_thinking_prefix
         self.chat_template_kwargs = {}
@@ -153,8 +151,8 @@ class Template(ProcessorMixin):
         self._agent_template = agent_template
         self.norm_bbox = norm_bbox or self.norm_bbox
         self.mode: Literal['transformers', 'vllm', 'lmdeploy', 'sglang', 'train', 'rlhf', 'kto'] = 'transformers'
-        self.task_type: Literal['causal_lm', 'seq_cls', 'embedding', 'prm', 'reranker',
-                                'generative_reranker'] = 'causal_lm'
+        self.task_type: Literal['causal_lm', 'seq_cls', 'embedding', 'prm', 'reranker', 'generative_reranker',
+                                'decision'] = 'causal_lm'
         self.use_megatron = False
         self._handles = []
         self._deepspeed_initialize = None
@@ -162,25 +160,47 @@ class Template(ProcessorMixin):
         if processor is not None:
             self.init_processor(processor)
 
+    def _get_chat_template_arg(self, name, inputs=None, alias=None):
+        """Return the first explicit override from request kwargs, then template kwargs."""
+        sources = (None if inputs is None else inputs.chat_template_kwargs, self.chat_template_kwargs)
+        for kwargs in sources:
+            if kwargs is None:
+                continue
+            value = kwargs.get(name)
+            if value is None and alias is not None:
+                value = kwargs.get(alias)
+            if value is not None:
+                return value
+        return None
+
     def _get_enable_thinking(self, inputs=None):
-        enable_thinking = None if inputs is None else inputs.chat_template_kwargs.get('enable_thinking')
+        enable_thinking = self._get_chat_template_arg('enable_thinking', inputs, self.jinja_enable_thinking_key)
         if enable_thinking is None:
             enable_thinking = self.enable_thinking
+        return self._normalize_enable_thinking(enable_thinking)
+
+    def _normalize_enable_thinking(self, enable_thinking):
+        if self.template_meta.force_thinking:
+            return self._force_thinking(enable_thinking)
         return enable_thinking
 
+    def _force_thinking(self, enable_thinking):
+        if enable_thinking is False:
+            logger.warning_once(f'{self.template_meta.template_type} only supports thinking mode; '
+                                'ignoring enable_thinking=False.')
+        return True
+
     def _get_preserve_thinking(self, inputs=None):
-        preserve_thinking = None if inputs is None else inputs.chat_template_kwargs.get('preserve_thinking')
+        preserve_thinking = self._get_chat_template_arg('preserve_thinking', inputs)
         if preserve_thinking is None:
             preserve_thinking = self.preserve_thinking
         if preserve_thinking is None:
+            preserve_thinking = self.template_meta.preserve_thinking
+        if preserve_thinking is None:
             enable_thinking = self._get_enable_thinking(inputs)
-            if self.template_meta.is_thinking or enable_thinking:
-                if self.is_training and self.loss_scale.base_strategy != 'last_round':
-                    preserve_thinking = True
-                else:
-                    preserve_thinking = False
-            else:
-                preserve_thinking = True
+            thinking_template = self.template_meta.is_thinking or enable_thinking
+            preserve_thinking = (not thinking_template
+                                 or (self.is_training and self.loss_scale.base_strategy != 'last_round'))
         return preserve_thinking
 
     def _get_response_prefix(self, inputs=None):
@@ -192,6 +212,8 @@ class Template(ProcessorMixin):
         elif not self.use_chat_template:
             return ''
         enable_thinking = self._get_enable_thinking(inputs)
+        if enable_thinking is None:
+            return ''
         if enable_thinking:
             return self.template_meta.thinking_prefix
         else:
@@ -265,6 +287,14 @@ class Template(ProcessorMixin):
                 self.dummy_model = get_model_processor(self.model_info.model_dir, return_dummy_model=True)[0]
         return self.dummy_model
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['model'] = None
+        state['dummy_model'] = None
+        state['_handles'] = []
+        state['_deepspeed_initialize'] = None
+        return state
+
     @staticmethod
     def _load_image(image, load_images: bool):
         if load_images:
@@ -326,6 +356,8 @@ class Template(ProcessorMixin):
                 inputs.tools = [agent_template._parse_json(tool) for tool in inputs.tools]
             else:
                 raise ValueError(f'inputs.tools: {inputs.tools}')
+            # Tools may also come from a request payload rather than a preprocessed dataset.
+            inputs.tools = [remove_arrow_padding(tool) if isinstance(tool, dict) else tool for tool in inputs.tools]
             for i, tool in enumerate(inputs.tools):
                 inputs.tools[i] = agent_template.wrap_tool(tool)
 
@@ -341,6 +373,8 @@ class Template(ProcessorMixin):
                     i += 1
                 tool_call_msgs = messages[i_start:i + 1]
                 tool_content = agent_template._format_tool_calls(tool_call_msgs)
+                pre_message = messages[i_start - 1] if i_start > 0 else None
+                tool_content = agent_template._add_tool_call_prefix(tool_content, pre_message)
                 merged_message = {'role': 'assistant', 'content': tool_content}
                 # Preserve loss/loss_scale fields from the first tool_call message.
                 for msg in tool_call_msgs:
@@ -352,8 +386,56 @@ class Template(ProcessorMixin):
             else:
                 i += 1
 
+    def _preprocess_standalone_tools(self, inputs: StdTemplateInputs) -> None:
+        """Fold tool observations without a preceding assistant call into the query.
+
+        The SWIFT encoder consumes alternating query/assistant pairs. A native chat
+        template can nevertheless accept a tool result directly after a user message.
+        Agent templates provide the exact observation syntax, which is appended to the
+        current query before pairing it with the following assistant response.
+        """
+        if self.template_backend != 'swift':
+            return
+        messages = inputs.messages
+        i = 0
+        while i < len(messages):
+            if (messages[i]['role'] != 'tool' or i > 0 and messages[i - 1]['role'] in {'assistant', 'tool'}):
+                i += 1
+                continue
+
+            i_start = i
+            while i + 1 < len(messages) and messages[i + 1]['role'] == 'tool':
+                i += 1
+            tool_messages = messages[i_start:i + 1]
+
+            if i_start == 0:
+                raise ValueError('A standalone tool message must follow a user message.')
+            query_message = messages[i_start - 1]
+            if query_message['role'] != 'user':
+                raise ValueError(
+                    f'A standalone tool message must follow a user message. Previous message: {query_message}')
+            query_content = query_message.get('content') or ''
+            if not isinstance(query_content, str):
+                raise ValueError('Standalone tool messages currently require text-only user content. '
+                                 f'Content: {query_content}')
+
+            agent_template = self.agent_template
+            agent_template.template_meta = self.template_meta
+            tool_context = agent_template._format_standalone_tool_responses(tool_messages)
+            if not all(isinstance(context, str) for context in tool_context):
+                raise ValueError(f'Standalone tool formatting must produce text contexts: {tool_context}')
+            query_message['content'] = query_content + ''.join(tool_context)
+            del messages[i_start:i + 1]
+            i = i_start
+
     def prepare_engine_kwargs(self) -> Dict[str, Any]:
         return {}
+
+    def prepare_pooling_params(self, pooling_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        return pooling_kwargs
+
+    def extract_embedding(self, result) -> Any:
+        return result.outputs.data.cpu().numpy().tolist()
 
     def _get_max_pixels(self, inputs=None):
         max_pixels = None if inputs is None else inputs.chat_template_kwargs.get('max_pixels')
@@ -366,7 +448,6 @@ class Template(ProcessorMixin):
         inputs: StdTemplateInputs,
     ) -> None:
         self._preprocess_tools(inputs)
-        self._preprocess_tool_call(inputs)
         if self.model_meta.is_multimodal:
             self._replace_image_tags(inputs)
             self._replace_start_image_tags(inputs)
@@ -593,6 +674,15 @@ class Template(ProcessorMixin):
             encoded['labels'] = labels
         return encoded
 
+    def _decision_encode(self, inputs: TemplateInputs) -> Dict[str, Any]:
+        chosen = inputs.chosen
+        encoded = self._encode_truncated(chosen)
+        if self.is_training:
+            target_probs = chosen.extra_kwargs.get('target_probs')
+            if target_probs is not None:
+                encoded['target_probs'] = target_probs
+        return encoded
+
     @torch.inference_mode()
     @retry_decorator(3)
     def encode(self,
@@ -638,6 +728,8 @@ class Template(ProcessorMixin):
             encoded = self._embedding_encode(inputs)
         elif self.task_type in {'reranker', 'generative_reranker'}:
             encoded = self._reranker_encode(inputs)
+        elif self.task_type == 'decision':
+            encoded = self._decision_encode(inputs)
         else:
             raise ValueError(f'task_type: {self.task_type} is not supported.')
 
@@ -682,7 +774,7 @@ class Template(ProcessorMixin):
             keys.update(r.keys())
             length.append(r['length'])
         for key in keys:
-            if key == 'position_ids' and is_3d_position_ids or key in {'mm_token_type_ids'}:
+            if key == 'position_ids' and is_3d_position_ids or key in {'mm_token_type_ids', 'image_token_types'}:
                 packed[key] = torch.cat([x.get(key) for x in row], dim=-1)
             elif key in {'input_ids', 'labels', 'loss_scale', 'position_ids', 'token_type_ids'}:
                 packed[key] = sum((x.get(key) or [] for x in row), start=[])
@@ -726,6 +818,37 @@ class Template(ProcessorMixin):
                 preds = [(logprob >= 0.5).nonzero(as_tuple=True)[0].tolist() for logprob in torch.sigmoid(logits)]
                 logprobs = F.logsigmoid(logits)
             logprobs = [self._get_seq_cls_logprobs(pred, logprobs[i], top_logprobs) for i, pred in enumerate(preds)]
+        return preds, logprobs
+
+    def _decode_decision(self, output, top_logprobs: int):
+        """Turn a decision forward's `ScoringOutput` into per-record predictions.
+
+        Option sets are small (<=16), so the whole distribution is returned rather than
+        a `top_logprobs` slice (the arg is kept for parity with the engine's decode dispatch).
+        """
+        from swift.model.decision_head import masked_argmax, masked_softmax
+        logits = output.logits
+        option_mask = getattr(output, 'option_mask', None)
+        if option_mask is None:
+            option_mask = torch.ones_like(logits, dtype=torch.bool)
+        probs = masked_softmax(logits, option_mask)  # [total_q, max_opt]
+        preds_idx = masked_argmax(logits, option_mask)  # [total_q]
+        counts = getattr(output, 'counts', None)
+        if counts is None:
+            counts = [logits.shape[0]]
+        elif isinstance(counts, torch.Tensor):
+            counts = counts.tolist()
+
+        preds = []
+        start = 0
+        for c in counts:
+            record = []
+            for j in range(start, start + int(c)):
+                mask_j = option_mask[j]
+                record.append({'index': int(preds_idx[j]), 'probs': probs[j][mask_j].tolist()})
+            preds.append(record)
+            start += int(c)
+        logprobs = [None] * len(preds)
         return preds, logprobs
 
     def decode_generate_ids(self,
@@ -793,7 +916,8 @@ class Template(ProcessorMixin):
             # [-1:]: fix OpenGVLab/Mini-InternVL-Chat-4B-V1-5
             template_suffix = tokenizer.encode(template_suffix, add_special_tokens=False)[-1:]
 
-        len_tokens = len(template_suffix)
+        # a template that renders its own terminator has no suffix_stop
+        len_tokens = len(template_suffix or [])
         if is_finished and generate_ids[-len_tokens:] == template_suffix:
             generate_ids = generate_ids[:-len_tokens]
         elif not is_finished:
@@ -811,8 +935,12 @@ class Template(ProcessorMixin):
 
     @staticmethod
     def _save_pil_image(image: Image.Image) -> str:
+        # `Image.tobytes()` only returns the flattened pixel stream, without mode or shape.
+        # Include them in the cache key so images that share pixel bytes but differ in
+        # mode/size do not collide onto the same cached file.
         img_bytes = image.tobytes()
-        img_hash = hashlib.sha256(img_bytes).hexdigest()
+        meta = f'{image.mode}-{image.width}x{image.height}-'.encode()
+        img_hash = hashlib.sha256(meta + img_bytes).hexdigest()
         tmp_dir = os.path.join(get_cache_dir(), 'tmp', 'images')
         logger.info_once(f'create tmp_dir: {tmp_dir}')
         os.makedirs(tmp_dir, exist_ok=True)
@@ -821,8 +949,25 @@ class Template(ProcessorMixin):
             image.save(img_path)
         return img_path
 
-    @staticmethod
+    def _encode_content_text(self, text: str) -> Optional[List[int]]:
+        """Content text encoded as ordinary BPE, or None to tokenize as usual.
+
+        Matches the official renderers that pass `allow_special=False`: the whole text is encoded once with
+        special tokens disallowed, so markers merge with the surrounding text instead of becoming control ids.
+        """
+        markers = getattr(self.template_meta, 'content_text_markers', None)
+        if not markers or not any(marker in text for marker in markers):
+            return None
+        bpe = getattr(self.tokenizer, 'model', None)
+        if bpe is not None and hasattr(bpe, 'encode'):
+            try:
+                return list(bpe.encode(text, disallowed_special=()))
+            except TypeError:
+                pass
+        return self._tokenize(text, split_special_tokens=True)
+
     def _concat_context_list(
+            self,
             context_list: List[Context],
             res_context_list: List[Context],  # inplace
             res_context_type: List[ContextType],  # inplace
@@ -835,6 +980,7 @@ class Template(ProcessorMixin):
         if round0 is not None:
             round1 = str(round0 + 1)
             round0 = str(round0)
+        old_str_list = ['{{SYSTEM}}', '{{QUERY}}', '{{ROUND0}}', '{{ROUND1}}']
         for context in context_list:
             if isinstance(context, str):
                 if '{{RESPONSE}}' == context:
@@ -842,12 +988,23 @@ class Template(ProcessorMixin):
                     res_context_list.append(response)
                     res_context_type.append(ContextType.RESPONSE)
                     continue
-                old_str_list = ['{{SYSTEM}}', '{{QUERY}}', '{{ROUND0}}', '{{ROUND1}}']
                 new_str_list = [system, query, round0, round1]
                 for (old_str, new_str) in zip(old_str_list, new_str_list):
-                    if new_str is not None and old_str in context:
-                        assert isinstance(new_str, str), f'new_str: {new_str}'
-                        context = context.replace(old_str, new_str)
+                    if new_str is None or old_str not in context:
+                        continue
+                    assert isinstance(new_str, str), f'new_str: {new_str}'
+                    # only the query is pre-tokenized as content text; a system value keeps its
+                    # family-specific structure and goes through the normal encode
+                    tokens = self._encode_content_text(new_str) if old_str == '{{QUERY}}' else None
+                    if tokens is not None:
+                        head, _, tail = context.partition(old_str)
+                        if not any(placeholder in head + tail for placeholder in old_str_list):
+                            pieces = [piece for piece in (head, tokens, tail) if piece != '']
+                            res_context_list += pieces
+                            res_context_type += [ContextType.OTHER] * len(pieces)
+                            context = ''
+                            break
+                    context = context.replace(old_str, new_str)
             if len(context) == 0:
                 continue
             res_context_list.append(context)
@@ -904,6 +1061,25 @@ class Template(ProcessorMixin):
 
     def _tokenize(self, context, **kwargs):
         return self.tokenizer(context, return_attention_mask=False, add_special_tokens=False, **kwargs)['input_ids']
+
+    def _remove_response_separator_overlap(self, response: Context,
+                                           extra_context_list: Optional[List[Context]]) -> List[Context]:
+        """Keep sampled terminal tokens while removing their overlap from a template separator."""
+        response_ids = get_token_backed_response_ids(response)
+        if not response_ids or not extra_context_list:
+            return extra_context_list or []
+        if any(not isinstance(context, str) for context in extra_context_list):
+            return extra_context_list
+
+        separator_ids = []
+        for context in extra_context_list:
+            separator_ids.extend(self._tokenize(context))
+        max_overlap = min(len(response_ids), len(separator_ids))
+        for overlap in range(max_overlap, 0, -1):
+            if response_ids[-overlap:] == separator_ids[:overlap]:
+                remaining_ids = separator_ids[overlap:]
+                return [remaining_ids] if remaining_ids else []
+        return extra_context_list
 
     def replace_tag(self, media_type: Literal['image', 'video', 'audio'], index: int,
                     inputs: StdTemplateInputs) -> List[Context]:
@@ -1144,12 +1320,16 @@ class Template(ProcessorMixin):
         kwargs = {}
         if inputs.tools:
             kwargs['tools'] = inputs.tools
-        enable_thinking = self._get_enable_thinking(inputs)
-        if self.template_meta.is_thinking or enable_thinking:
-            kwargs[self.jinja_enable_thinking_key] = enable_thinking
-            kwargs['preserve_thinking'] = self._get_preserve_thinking(inputs)
         kwargs.update(self.chat_template_kwargs)
         kwargs.update(inputs.chat_template_kwargs)
+        enable_thinking = self._get_enable_thinking(inputs)
+        if enable_thinking is not None and (self.template_meta.is_thinking or enable_thinking):
+            kwargs[self.jinja_enable_thinking_key] = enable_thinking
+        preserve_thinking = self._get_preserve_thinking(inputs)
+        explicit_preserve = inputs is not None and 'preserve_thinking' in inputs.chat_template_kwargs
+        if self.template_meta.is_thinking and (enable_thinking is not None or explicit_preserve
+                                               or self.preserve_thinking is not None):
+            kwargs['preserve_thinking'] = preserve_thinking
         text = self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=add_generation_prompt, **kwargs)
         answer_len = 1 if self.is_training else 0
@@ -1167,50 +1347,60 @@ class Template(ProcessorMixin):
             system = self.agent_template._format_tools(tools, system, inputs.messages[0])
         return system
 
-    def _is_add_non_thinking_round(self, messages, i: int, start_idx: int):
-        message = messages[i]
-        if not (i >= start_idx and message['role'] == 'assistant'):
-            return False
-        if self.non_thinking_prefix_only_after_user and not (i > 0 and messages[i - 1]['role'] == 'user'):
-            return False
-        return True
+    @staticmethod
+    def _get_last_user_index(messages) -> int:
+        for i in range(len(messages) - 1, -1, -1):
+            message = messages[i]
+            if message['role'] == 'user' or (message['role'] == 'tool' and message.get('_tool_user_followup')):
+                return i
+        return -1
 
-    def _add_non_thinking_prefix(self, inputs, thinking_prefix='<think>') -> None:
+    def _get_current_round_start(self, messages) -> int:
+        """Assistant messages before this boundary belong to history."""
+        return self._get_last_user_index(messages)
+
+    def _non_thinking_prefix_start(self, messages) -> int:
+        if not self.is_training or self.loss_scale.base_strategy == 'last_round':
+            return self._get_last_user_index(messages)
+        return -1
+
+    def _is_add_non_thinking_round(self, messages, i: int, start_idx: int):
+        return i >= start_idx and messages[i]['role'] == 'assistant'
+
+    def _add_non_thinking_prefix(self,
+                                 inputs,
+                                 thinking_prefix='<think>',
+                                 non_thinking_prefix: Optional[str] = None) -> None:
         messages = inputs.messages
-        non_thinking_prefix = self.template_meta.non_thinking_prefix
+        if non_thinking_prefix is None:
+            non_thinking_prefix = self.template_meta.non_thinking_prefix
         if non_thinking_prefix:
-            # Determine the starting index for processing messages
-            # During inference or when using 'last_round' strategy, only process the last round
-            # Otherwise, process all messages (start_idx = -1 means start from the beginning)
-            if not self.is_training or self.loss_scale.base_strategy == 'last_round':
-                start_idx = get_last_user_round(messages)
-            else:
-                start_idx = -1
+            prefixes = (thinking_prefix, non_thinking_prefix)
+            start_idx = self._non_thinking_prefix_start(messages)
             for i, message in enumerate(messages):
                 if not self._is_add_non_thinking_round(messages, i, start_idx):
                     continue
                 content = message['content']
-                # After merge, content may be a list; only process the first element.
-                if isinstance(content, list):
-                    _add_prefix = content and isinstance(content[0], str) and not content[0].startswith(
-                        (thinking_prefix, non_thinking_prefix))
-                    if _add_prefix:
-                        content[0] = non_thinking_prefix + content[0]
-                elif isinstance(content, str):
-                    if not content.startswith((thinking_prefix, non_thinking_prefix)):
-                        message['content'] = non_thinking_prefix + content
+                # Only the first merged fragment owns the reasoning prefix.
+                parts = content if isinstance(content, list) else [content]
+                if parts and isinstance(parts[0], str) and not parts[0].startswith(prefixes):
+                    parts[0] = non_thinking_prefix + parts[0]
+                    message['content'] = parts if isinstance(content, list) else parts[0]
 
     def _remove_thinking_content(self, content: str, thinking_suffix='</think>') -> str:
         content = content.split(thinking_suffix)[-1].strip()
         return self.template_meta.history_thinking_prefix + content
 
-    def _remove_history_thinking(self, inputs) -> None:
+    def _remove_history_thinking(self, inputs, keep_tool_call_history: bool = False) -> None:
         messages = inputs.messages
-        # Delete the previous 'think' entries from the messages.
-        last_user_round = get_last_user_round(messages)
+        current_round_start = self._get_current_round_start(messages)
         for i, message in enumerate(messages):
-            # Delete the content before '</think>' in all assistant turns except the last round.
-            if message['role'] == 'assistant' and i < last_user_round:
+            # Assistant turns before the current round keep only their reasoning suffix.
+            if message['role'] == 'assistant' and i < current_round_start:
+                if keep_tool_call_history:
+                    next_role = messages[i + 1]['role'] if i + 1 < len(messages) else None
+                    if next_role == 'tool':
+                        continue
                 content = message['content']
                 # After merge, content may be a list; only process the first element.
                 if isinstance(content, list) and content and isinstance(content[0], str):
@@ -1236,6 +1426,8 @@ class Template(ProcessorMixin):
         Returns:
             None. The input messages list is updated in-place.
         """
+        self._preprocess_tool_call(inputs)
+        self._preprocess_standalone_tools(inputs)
         messages = inputs.messages
         if len(messages) < 2:
             return
@@ -1248,14 +1440,52 @@ class Template(ProcessorMixin):
                 i_start = i
                 while i + 1 < len(messages) and messages[i + 1]['role'] == 'tool':
                     i += 1
-                pre_message['content'], tool_content = self.agent_template._format_tool_responses(
-                    pre_content, messages[i_start:i + 1])
-                # where tool_content is a List.
-                messages[i_start:i + 1] = [{'role': 'tool', 'content': tool_content}]
+                agent = self.agent_template
+                agent.template_meta = self.template_meta  # Also needed for already-serialized tool calls.
+                pre_message['content'], tool_content = agent._format_tool_responses(pre_content,
+                                                                                    messages[i_start:i + 1])
+                query_message = {'role': 'tool', 'content': tool_content}
+                user_end = i + 1
+                while (user_end < len(messages) and messages[user_end]['role'] == 'user'
+                       and isinstance(messages[user_end]['content'], str)):
+                    user_end += 1
+                # Keep tool results and follow-ups in one query so the pairwise encoder still sees
+                # (query, assistant).
+                is_react = agent.keyword.action in pre_content and agent.keyword.action_input in pre_content
+                if user_end > i + 1 and self.use_chat_template:
+                    if is_react and agent.uses_react_tool_responses:
+                        merged = agent._format_react_tool_user_followup(tool_content, messages[i + 1:user_end])
+                    else:
+                        merged = agent._format_tool_user_followup(messages[i_start:i + 1], messages[i + 1:user_end])
+                    if merged is not None:
+                        query_message = {
+                            **messages[user_end - 1], 'role': 'tool',
+                            'content': merged,
+                            '_tool_user_followup': True
+                        }
+                        i = user_end - 1
+                    else:
+                        # no follow-up format: replay the boundary so the merged turn still renders as two
+                        boundary = self._query_turn_boundary()
+                        additions = []
+                        for message_ in messages[i + 1:user_end]:
+                            additions += [boundary, message_['content']]
+                        additions.append(self._query_turn_suffix())
+                        content_ = query_message['content']
+                        if isinstance(content_, list):
+                            query_message['content'] = content_ + additions
+                        else:
+                            query_message['content'] = content_ + ''.join(additions)
+                        i = user_end - 1
+                messages[i_start:i + 1] = [query_message]
                 i = i_start + 1
-            elif pre_role == 'assistant' and role == 'assistant' or pre_role == 'user' and role == 'user':
-                # Consecutive messages from the assistant/user role need to be merged to prevent errors.
-                if self.template_backend == 'swift' and pre_role == 'assistant':
+            elif pre_role == 'tool' and role == 'user' and not self.use_chat_template:
+                raise ValueError('A user turn after a tool result requires use_chat_template=True: the non-chat '
+                                 'encoder keeps only the last round and would silently drop the tool context. '
+                                 'Enable use_chat_template or use a single-round sample.')
+            elif pre_role == 'assistant' and role == 'assistant':
+                # Consecutive assistant messages are one response; merge them into one turn.
+                if self.template_backend == 'swift':
                     for key in ['content', 'loss', 'loss_scale']:
                         pre_val = pre_message.get(key)
                         cur_val = message.get(key)
@@ -1264,8 +1494,39 @@ class Template(ProcessorMixin):
                 else:
                     pre_message['content'] = pre_content + content
                 messages.pop(i)
+            elif pre_role == 'user' and role == 'user' and isinstance(pre_content, str) and isinstance(content, str):
+                # two user turns are still two turns in the jinja: replay the boundary, don't glue
+                pre_message['content'] = pre_content + self._query_turn_boundary() + content
+                messages.pop(i)
             else:
                 i += 1
+
+    def _query_turn_suffix(self) -> str:
+        """Text `prompt` renders after `{{QUERY}}`."""
+        for context in (self.template_meta.prompt or []):
+            if isinstance(context, str) and '{{QUERY}}' in context:
+                return context.split('{{QUERY}}', 1)[1]
+        return ''
+
+    def _query_turn_boundary(self) -> str:
+        """Text rendered between two query turns: `chat_sep` plus the prompt's opener."""
+        closing = ''.join(c for c in (self.template_meta.chat_sep or []) if isinstance(c, str))
+        return closing + self._query_turn_prefix()
+
+    def _query_turn_prefix(self) -> str:
+        """Text `prompt` renders before `{{QUERY}}`."""
+        for context in (self.template_meta.prompt or []):
+            if isinstance(context, str) and '{{QUERY}}' in context:
+                return context.split('{{QUERY}}', 1)[0]
+        return ''
+
+    def _on_messages_ready(self, inputs: StdTemplateInputs) -> None:
+        """Hook after the thinking policy and message pairing, before the contexts are built.
+
+        A family that rewrites message content into its own encoding form does it here, so later
+        passes see the final shape instead of relying on where this call happens to sit.
+        """
+        return
 
     def _swift_encode(self, inputs: StdTemplateInputs):
         template_meta = self.template_meta
@@ -1279,6 +1540,7 @@ class Template(ProcessorMixin):
         else:
             system = None
         self._get_std_messages(inputs.messages)
+        self._on_messages_ready(inputs)
         n_round = len(inputs.messages) // 2
         if n_round > 1 and not self.template_meta.support_multi_round:
             logger.warning_once(
@@ -1352,8 +1614,8 @@ class Template(ProcessorMixin):
                 # self.is_training needed because we may want to continue generation from
                 # the current response
                 add_eos = inputs.extra_kwargs.get('add_eos')
-                if add_eos is None:
-                    add_eos = (self.is_training
+                if add_eos is None or add_eos == 'auto':
+                    add_eos = (self.is_training or add_eos == 'auto'
                                or self.task_type != 'causal_lm') and not sep_token and not endswith_stop_words
                 if add_eos:
                     extra_context_list = template_meta.suffix
@@ -1362,6 +1624,11 @@ class Template(ProcessorMixin):
                 # final round and during inference.
                 context_list.append(response_prefix)
 
+            if query_message.get('_tool_user_followup'):
+                # Already-rendered prompt: do not expand literal {{QUERY}} / {{RESPONSE}} again.
+                res_context_list.extend(prompt)
+                res_context_types.extend([ContextType.OTHER] * len(prompt))
+                context_list = context_list[len(prompt):]
             self._concat_context_list(
                 context_list,
                 res_context_list,
@@ -1370,6 +1637,7 @@ class Template(ProcessorMixin):
                 response=response,
                 system=system,
                 round0=i)
+            extra_context_list = self._remove_response_separator_overlap(response, extra_context_list)
             res_context_list += extra_context_list
             res_context_types += [extra_context_type] * len(extra_context_list)
         if template_meta.auto_add_bos and sep_token:
@@ -1405,9 +1673,10 @@ class Template(ProcessorMixin):
             loss_scale = torch.tensor(loss_scale)[protected].tolist()
             loss_scale[0] = 0
             encoded['loss_scale'] = loss_scale
-        mm_token_type_ids = encoded.get('mm_token_type_ids')
-        if mm_token_type_ids is not None:
-            encoded['mm_token_type_ids'] = mm_token_type_ids[protected]
+        for key in ('mm_token_type_ids', 'image_token_types'):
+            token_types = encoded.get(key)
+            if token_types is not None:
+                encoded[key] = token_types[protected]
         return input_ids, labels
 
     @staticmethod
@@ -1421,8 +1690,10 @@ class Template(ProcessorMixin):
         length = max(lengths)
         return length
 
-    def _encode_truncated(self, inputs: StdTemplateInputs):
-        self._preprocess_inputs(inputs)
+    def _encode_for_mode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
+        """Mode dispatch for `_encode_truncated`. A template whose renderer also owns the
+        engine-mode prompt overrides this hook: the engine branch calls `Template._encode`
+        directly, so a subclass `_encode` override alone would be bypassed there."""
         if self.mode in {'vllm', 'lmdeploy', 'sglang'}:
             # For multi-modal models, images do not need to be pre processed here
             # vllm/lmdeploy/sglang will handle the logic
@@ -1436,6 +1707,11 @@ class Template(ProcessorMixin):
                     encoded[key] = value
         else:
             encoded = self._encode(inputs)
+        return encoded
+
+    def _encode_truncated(self, inputs: StdTemplateInputs):
+        self._preprocess_inputs(inputs)
+        encoded = self._encode_for_mode(inputs)
         input_ids = encoded.get('input_ids')
         labels = encoded.get('labels')
         length = self._get_length(input_ids, labels)
@@ -1469,7 +1745,7 @@ class Template(ProcessorMixin):
                 raise ValueError(f'Invalid truncation_strategy: {self.truncation_strategy}')
         encoded['length'] = length
         encoded['input_ids'] = input_ids
-        if self.task_type in {'seq_cls', 'embedding', 'reranker', 'generative_reranker'}:
+        if self.task_type in {'seq_cls', 'embedding', 'reranker', 'generative_reranker', 'decision'}:
             encoded.pop('labels', None)
             encoded.pop('loss_scale', None)
         else:
@@ -1543,6 +1819,8 @@ class Template(ProcessorMixin):
                 encoded['length'] += padding_len
             if encoded.get('mm_token_type_ids') is not None:
                 encoded['mm_token_type_ids'] = F.pad(encoded['mm_token_type_ids'], (0, padding_len), value=0)
+            if encoded.get('image_token_types') is not None:
+                encoded['image_token_types'] = F.pad(encoded['image_token_types'], (0, padding_len), value=-1)
 
     def debug_logger(self, inputs):
         if not strtobool(os.getenv('SWIFT_DEBUG', 'false')):
@@ -1597,7 +1875,8 @@ class Template(ProcessorMixin):
         for k, v in old_kwargs.items():
             if k in {
                     'input_ids', 'attention_mask', 'labels', 'position_ids', 'output_hidden_states', 'logits_to_keep',
-                    'max_length_q', 'max_length_k', 'cu_seq_lens_q', 'cu_seq_lens_k', 'mm_token_type_ids'
+                    'output_router_logits', 'max_length_q', 'max_length_k', 'cu_seq_lens_q', 'cu_seq_lens_k',
+                    'mm_token_type_ids', 'image_token_types'
             } and k not in kwargs:
                 kwargs[k] = v
         if 'inputs_embeds' in kwargs:
@@ -1679,6 +1958,8 @@ class Template(ProcessorMixin):
             res = self._embedding_data_collator(batch, padding_to=padding_to)
         elif self.task_type in {'reranker', 'generative_reranker'}:
             res = self._reranker_data_collator(batch, padding_to=padding_to)
+        elif self.task_type == 'decision':
+            res = self._decision_data_collator(batch, padding_to=padding_to)
         else:
             raise ValueError(f'task_type: {self.task_type} is not supported.')
         if not self.remove_unused_columns:
@@ -1734,8 +2015,9 @@ class Template(ProcessorMixin):
         res = self._data_collator(new_batch, padding_to=padding_to)
 
         # reward modeling
-        margin = [b['margin'] for b in batch if b.get('margin') is not None]
-        if margin:
+        has_margin = any(b.get('margin') is not None for b in batch)
+        if has_margin:
+            margin = [0.0 if b.get('margin') is None else b['margin'] for b in batch]
             res['margin'] = torch.tensor(margin, dtype=torch.float)
 
         return res
@@ -1852,6 +2134,72 @@ class Template(ProcessorMixin):
             res['labels'] = labels
         return res
 
+    def _decision_data_collator(self,
+                                batch: List[Dict[str, Any]],
+                                *,
+                                padding_to: Optional[int] = None) -> Dict[str, Any]:
+        record_metas = [b.pop('decision_meta', None) for b in batch]
+        record_targets = [b.pop('target_probs', None) for b in batch]
+        res = self._data_collator(batch, padding_to=padding_to)
+
+        # -- flatten per-record decision_meta into batched flat lists (len == total_q) --
+        flat: Dict[str, Any] = {
+            'record_index': [],
+            'n_options': [],
+            'kinds': [],
+            'question_spans': [],
+            'option_spans': [],
+            'counts': [],
+        }
+        max_opt = 0
+        for rec_i, meta in enumerate(record_metas):
+            self._extract_extra_decision_meta(meta, rec_i, flat)
+            if meta is None:
+                continue
+            n_options = [int(n) for n in (meta.get('n_options') or [])]
+            nq = len(n_options)
+            flat['counts'].append(nq)
+            flat['record_index'].extend([rec_i] * nq)
+            flat['n_options'].extend(n_options)
+            flat['kinds'].extend(meta.get('kinds') or [])
+            flat['question_spans'].extend(meta.get('question_spans') or [])
+            flat['option_spans'].extend(meta.get('option_spans') or [])
+            if nq:
+                max_opt = max(max_opt, max(n_options))
+        flat['max_opt'] = max_opt
+
+        padding_side = self.padding_side if self.is_training else 'left'
+        flat['left_padding'] = padding_side == 'left'
+        attention_mask = res.get('attention_mask')
+        if isinstance(attention_mask, torch.Tensor):
+            flat['seq_lens'] = attention_mask.sum(dim=-1).tolist()
+        else:
+            flat['seq_lens'] = None
+        res['decision_meta'] = flat
+
+        # -- flatten + pad target_probs into [total_q, max_opt] labels tensor --
+        if not all(t is None for t in record_targets) and max_opt > 0:
+            rows: List[List[float]] = []
+            for targets in record_targets:
+                if targets is None:
+                    continue
+                for q in targets:
+                    row = [0.0] * max_opt
+                    n = min(len(q), max_opt)
+                    row[:n] = [float(x) for x in q[:n]]
+                    rows.append(row)
+            if rows:
+                res['labels'] = torch.tensor(rows, dtype=torch.float32)
+
+        return res
+
+    def _extract_extra_decision_meta(self, meta: Optional[Dict[str, Any]], rec_i: int, flat: Dict[str, Any]) -> None:
+        """Hook for template-specific decision meta fields. The base implementation is a no-op;
+        subclasses (e.g. OmniJevTemplate) override this to flatten model-specific fields like
+        `option_markers` or `mm_counts` into ``flat`` without polluting the shared collator.
+        """
+        return
+
     def _data_collator(self, batch: List[Dict[str, Any]], *, padding_to: Optional[int] = None) -> Dict[str, Any]:
         """
         Args:
@@ -1875,7 +2223,9 @@ class Template(ProcessorMixin):
                 encoded['position_ids'] = list(range(len(val)))
 
         res = {}
-        gather_keys = ['labels', 'loss_scale', 'position_ids', 'token_type_ids', 'mm_token_type_ids']
+        gather_keys = [
+            'labels', 'loss_scale', 'position_ids', 'token_type_ids', 'mm_token_type_ids', 'image_token_types'
+        ]
         if self.padding_free:
             assert len(batch) == 1, f'batch: {batch}'
             for k in ['input_ids', 'channel'] + gather_keys:
@@ -1905,7 +2255,7 @@ class Template(ProcessorMixin):
             'attention_mask',
             'attention_mask_2d',
         ] + gather_keys
-        pad_values = [self.tokenizer.pad_token_id, 0., 0, 0] + [-100, 0., 0, 0, 0]
+        pad_values = [self.tokenizer.pad_token_id, 0., 0, 0] + [-100, 0., 0, 0, 0, -1]
         # Convert to tensor and remove unnecessary dimensions.
         seq_lens = None
         for key in pad_keys:
